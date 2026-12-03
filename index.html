@@ -378,6 +378,7 @@
         <span id="dynFilters"></span>
         <span id="sortBox"></span>
         <label class="chg-only" title="Mostrar solo los componentes con cambios sin implementar"><input type="checkbox" id="chkPendOnly" style="width:auto" onchange="pendOnly=this.checked;render()"> Solo pendientes</label>
+        <label class="chg-only" id="lblAbilDesc" style="display:none" title="Mostrar u ocultar el texto de cada habilidad en las tarjetas"><input type="checkbox" id="chkAbilDesc" style="width:auto" onchange="setAbilDesc(this.checked)"> Descripción de habilidades</label>
         <span class="spacer"></span>
         <span class="vswitch"><button id="vmLista" title="Ver como lista" onclick="setCompView('lista')">☰ Lista</button><button id="vmTarjetas" title="Ver como tarjetas" onclick="setCompView('tarjetas')">▦ Tarjetas</button></span>
         <button class="btn" id="bulkEditBtn" onclick="openBulkEdit()" disabled>Editar selección</button>
@@ -914,6 +915,8 @@ function splitList(s){ return String(s).split(',').map(x=>x.trim()).filter(Boole
 // Cada juego puede registrar sus cambios (p.trackChanges). Los cambios viven en p.changeLog:
 // {id,typeId,typeName,cardId,card,cardNum,fieldId,field,prev,next,by,at,kind,done,doneBy,doneAt}
 let pendOnly=false, chgTab='p', _pm=null;
+let showAbilDesc=false; try{ showAbilDesc=localStorage.getItem('hm_showAbilDesc')==='1'; }catch(_){}
+function setAbilDesc(on){ showAbilDesc=!!on; try{ localStorage.setItem('hm_showAbilDesc',on?'1':'0'); }catch(_){} render(); }
 const CHG_MAX=800;
 function chgUser(){ return (fbAuth.currentUser&&fbAuth.currentUser.email)||''; }
 function chgLog(p){ if(!p)return []; if(!Array.isArray(p.changeLog))p.changeLog=[]; return p.changeLog; }
@@ -1157,6 +1160,7 @@ function renderComponents(){
   const df=document.getElementById('dynFilters'); df.innerHTML='';
   const vmode=(p.viewMode==='tarjetas')?'tarjetas':'lista';
   renderTypeChecks(p,null);
+  { const lb=document.getElementById('lblAbilDesc'), ck=document.getElementById('chkAbilDesc'); if(lb)lb.style.display=(vmode==='tarjetas'&&p.fields.some(f=>f.type==='abilities'&&f.inCard!==false))?'':'none'; if(ck)ck.checked=showAbilDesc; }
   if(vmode==='tarjetas'){
     { const cur=filterState._selc||''; df.innerHTML+='<select onchange="setFilter(\'_selc\',this.value)"><option value="">Seleccionada: todas</option><option value="si" '+(cur==='si'?'selected':'')+'>Seleccionada: sí</option><option value="no" '+(cur==='no'?'selected':'')+'>Seleccionada: no</option></select> '; }
     p.fields.forEach(f=>{ const opts=filterOpts(f); if(!opts.length)return; df.innerHTML+=fdropHtml(f,opts); });
@@ -1198,6 +1202,7 @@ function renderComponents(){
 function setCompView(m){ curType().viewMode=m; save(); render(); }
 function cardValHtml(c,f){
   const v=valOf(c,f);
+  if(f.type==='abilities'&&showAbilDesc) return abilBlocksHtml(f,v);
   if(f.type==='abilities') return abilSorted(f,v).map(id=>{const a=(f.library||[]).find(x=>x.id===id); if(!a)return''; const cls=a.tipo==='Activa'?'act':a.tipo==='Pasiva'?'pas':''; return '<span class="chip '+cls+'"'+chipStyle(f,a.tipo)+' title="'+esc(abilityFull(a))+'">'+tok(a.nombre||a.texto)+'</span>';}).join('');
   if(f.type==='icons') return iconsHtml(v);
   if(f.type==='comments') return cmtCellHtml(c,f);
