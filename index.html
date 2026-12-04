@@ -676,9 +676,18 @@ const firebaseConfig={
 };
 firebase.initializeApp(firebaseConfig);
 const fbAuth=firebase.auth();
-const fbDoc=firebase.firestore().collection('workspaces').doc('principal');
+// Nube: cada juego vive en su propio documento ("workspaces/juego_<id>"), así cada uno
+// tiene su propio límite de 1 MB. "workspaces/principal_v2" guarda solo el orden de los juegos.
+// "workspaces/principal" (formato antiguo, todo junto) queda intacto como respaldo.
+const fbDb=firebase.firestore();
+const fbCol=fbDb.collection('workspaces');
+const fbOld=fbCol.doc('principal');
+const fbIdx=fbCol.doc('principal_v2');
+function fbGame(pid){ return fbCol.doc('juego_'+pid); }
 const CLIENT_ID=Math.random().toString(36).slice(2);
+const GAME_MAX=1000000;
 let cloudReady=false, saveTimer=null, fbUnsub=null, lastLocalEdit=0;
+let pushed={idx:null, games:{}}, lastPushAt={}, idxUnsub=null, gameUnsubs={};
 
 function doLogin(){
   const email=document.getElementById('loginEmail').value.trim();
@@ -704,49 +713,107 @@ fbAuth.onAuthStateChanged(user=>{
   }
 });
 
-function startSync(){
-  fbDoc.get().then(snap=>{
-    cloudReady=true;
-    if(snap.exists){ applyCloud(snap.data()); }
-    else { pushCloud(); } // primera vez: sube los datos locales
-    if(fbUnsub)fbUnsub();
-    fbUnsub=fbDoc.onSnapshot(s=>{
-      if(!s.exists||s.metadata.hasPendingWrites)return;
-      const d=s.data();
-      if(d.client===CLIENT_ID)return;
-      // Si acabas de hacer un cambio local (ej. borrar un campo), no dejes que un
-      // dato viejo llegado de la nube lo pise: reafirma tu versión y no apliques el remoto.
-      if(Date.now()-lastLocalEdit < 5000){ flushCloud(); return; }
-      applyCloud(d);
-      toast('Datos actualizados por '+(d.updatedBy||'el equipo'));
-    });
-  }).catch(()=>{ toast('No se pudo conectar con la nube'); });
+function cloudMeta(){ return {client:CLIENT_ID, updatedBy:(fbAuth.currentUser&&fbAuth.currentUser.email)||'', updatedAt:firebase.firestore.FieldValue.serverTimestamp()}; }
+function idxStr(s){ return JSON.stringify({v:2, order:s.projects.map(p=>p.id)}); }
+function strBytes(s){ return new Blob([s]).size; }
+function savedActiveId(){ try{ return localStorage.getItem('hm_activeId'); }catch(e){ return null; } }
+function rememberActive(){ try{ localStorage.setItem('hm_activeId',state.activeId); }catch(e){} }
+
+// Primera vez con el formato nuevo: copia cada juego del documento antiguo a su propio documento.
+async function migrateToV2(){
+  const old=await fbOld.get({source:'server'});
+  let s=null; if(old.exists){ try{ s=JSON.parse(old.data().data); }catch(e){} }
+  if(!s||!Array.isArray(s.projects)||!s.projects.length) return false;
+  const b=fbDb.batch(), meta=cloudMeta();
+  s.projects.forEach(p=>b.set(fbGame(p.id),Object.assign({data:JSON.stringify(p)},meta)));
+  b.set(fbIdx,Object.assign({data:idxStr(s), migradoDe:'principal'},meta));
+  await b.commit();
+  return true;
 }
-function applyCloud(d){
+async function startSync(){
   try{
-    const s=JSON.parse(d.data);
-    if(s&&s.projects&&s.projects.length){
-      s.projects.forEach(migrateProject);
-      state=s;
+    let snap=await fbIdx.get({source:'server'});
+    if(!snap.exists && await migrateToV2()) snap=await fbIdx.get({source:'server'});
+    cloudReady=true;
+    if(!snap.exists){ pushCloud(true); listen(); return; } // nube vacía: sube los datos locales
+    const idx=JSON.parse(snap.data().data);
+    const docs=await Promise.all(idx.order.map(pid=>fbGame(pid).get({source:'server'})));
+    const projects=[]; pushed={idx:snap.data().data, games:{}};
+    docs.forEach(d=>{ if(!d.exists)return; try{ const raw=d.data().data; const p=JSON.parse(raw); pushed.games[p.id]=raw; projects.push(p); }catch(e){} });
+    if(projects.length){
+      projects.forEach(migrateProject);
+      const act=savedActiveId()||state.activeId;
+      state={projects, activeId:act};
       if(!state.projects.some(p=>p.id===state.activeId))state.activeId=state.projects[0].id;
-      selected.clear(); resetFilters();
-      histRecord();
-      cacheLocal(JSON.stringify(state));
-      render();
-    }
-  }catch(e){}
+      selected.clear(); resetFilters(); histRecord(); cacheLocal(JSON.stringify(state)); render();
+    } else pushCloud(true);
+    listen();
+  }catch(e){ console.error(e); toast('No se pudo conectar con la nube'); }
 }
-function pushCloud(){
-  fbDoc.set({
-    data:JSON.stringify(state),
-    client:CLIENT_ID,
-    updatedBy:(fbAuth.currentUser&&fbAuth.currentUser.email)||'',
-    updatedAt:firebase.firestore.FieldValue.serverTimestamp()
-  }).catch(e=>toast(/longer than|too large|exceeds/i.test(String(e&&e.message||e))?'No se pudo guardar en la nube: los datos superan el límite de 1 MB del documento. Los cambios quedan solo en este navegador; avisa para liberar espacio.':'No se pudo guardar en la nube — revisa tu conexión'));
+function stopListen(){ if(idxUnsub){ idxUnsub(); idxUnsub=null; } Object.values(gameUnsubs).forEach(u=>u()); gameUnsubs={}; }
+function listen(){
+  stopListen(); fbUnsub=stopListen;
+  idxUnsub=fbIdx.onSnapshot(s=>{
+    if(!s.exists||s.metadata.hasPendingWrites)return;
+    const d=s.data(); if(d.client===CLIENT_ID||d.data===pushed.idx)return;
+    if(Date.now()-(lastPushAt._idx||0)<5000){ flushCloud(true); return; }
+    onRemoteIdx(d);
+  });
+  syncGameListeners();
+}
+function syncGameListeners(){
+  if(!idxUnsub)return;
+  const ids=new Set(state.projects.map(p=>p.id));
+  Object.keys(gameUnsubs).forEach(pid=>{ if(!ids.has(pid)){ gameUnsubs[pid](); delete gameUnsubs[pid]; } });
+  ids.forEach(pid=>{ if(gameUnsubs[pid])return;
+    gameUnsubs[pid]=fbGame(pid).onSnapshot(s=>{
+      if(!s.exists||s.metadata.hasPendingWrites)return;
+      const d=s.data(); if(d.client===CLIENT_ID||d.data===pushed.games[pid])return;
+      // Si acabas de cambiar este juego, no dejes que un dato viejo de la nube lo pise: reafirma tu versión.
+      if(Date.now()-(lastPushAt[pid]||0)<5000){ flushCloud(true); return; }
+      const i=state.projects.findIndex(x=>x.id===pid); if(i<0)return;
+      let p; try{ p=JSON.parse(d.data); }catch(e){ return; }
+      migrateProject(p); pushed.games[pid]=d.data; state.projects[i]=p;
+      afterRemote(d);
+    });
+  });
+}
+async function onRemoteIdx(d){
+  let idx; try{ idx=JSON.parse(d.data); }catch(e){ return; }
+  const have=new Map(state.projects.map(p=>[p.id,p]));
+  const missing=idx.order.filter(pid=>!have.has(pid));
+  const got=await Promise.all(missing.map(pid=>fbGame(pid).get({source:'server'})));
+  got.forEach(g=>{ if(!g.exists)return; try{ const raw=g.data().data; const p=JSON.parse(raw); migrateProject(p); have.set(p.id,p); pushed.games[p.id]=raw; }catch(e){} });
+  const projects=idx.order.map(pid=>have.get(pid)).filter(Boolean);
+  if(!projects.length)return;
+  state.projects.forEach(p=>{ if(!idx.order.includes(p.id)) delete pushed.games[p.id]; });
+  pushed.idx=d.data; state.projects=projects;
+  if(!state.projects.some(p=>p.id===state.activeId))state.activeId=state.projects[0].id;
+  syncGameListeners(); afterRemote(d);
+}
+function afterRemote(d){ histRecord(); cacheLocal(JSON.stringify(state)); render(); toast('Datos actualizados por '+(d.updatedBy||'el equipo')); }
+// Sube solo los juegos que cambiaron (force: todos), y borra de la nube los juegos eliminados.
+function pushCloud(force){
+  if(!cloudReady)return;
+  const b=fbDb.batch(), meta=cloudMeta(), pend={}, big=[]; let n=0;
+  state.projects.forEach(p=>{ const str=JSON.stringify(p); if(force!==true&&pushed.games[p.id]===str)return;
+    if(strBytes(str)>GAME_MAX){ big.push(p.name); return; }
+    b.set(fbGame(p.id),Object.assign({data:str},meta)); pend[p.id]=str; n++; });
+  const ids=new Set(state.projects.map(p=>p.id));
+  Object.keys(pushed.games).forEach(pid=>{ if(!ids.has(pid)){ b.delete(fbGame(pid)); pend[pid]=null; n++; } });
+  const is=idxStr(state); const idxCh=force===true||is!==pushed.idx; if(idxCh){ b.set(fbIdx,Object.assign({data:is},meta)); n++; }
+  if(big.length) toast('No se pudo guardar en la nube "'+big.join('", "')+'": el juego supera el límite de 1 MB. Sus cambios quedan solo en este navegador; avisa para liberar espacio.');
+  if(!n)return;
+  const now=Date.now(); Object.keys(pend).forEach(pid=>lastPushAt[pid]=now); if(idxCh)lastPushAt._idx=now;
+  b.commit().then(()=>{
+    Object.entries(pend).forEach(([pid,str])=>{ if(str===null)delete pushed.games[pid]; else pushed.games[pid]=str; });
+    if(idxCh)pushed.idx=is;
+    syncGameListeners();
+  }).catch(e=>toast(/longer than|too large|exceeds/i.test(String(e&&e.message||e))?'No se pudo guardar en la nube: un juego supera el límite de 1 MB. Los cambios quedan solo en este navegador; avisa para liberar espacio.':'No se pudo guardar en la nube — revisa tu conexión'));
 }
 // Sube el cambio a la nube de inmediato (sin esperar los 600 ms), para cambios
 // estructurales como borrar/duplicar campos, así no se pierden ni "reaparecen".
-function flushCloud(){ if(cloudReady){ clearTimeout(saveTimer); pushCloud(); } }
+function flushCloud(force){ if(cloudReady){ clearTimeout(saveTimer); pushCloud(force); } }
 
 let state=load();
 /* ---------- Deshacer / Rehacer ---------- */
@@ -902,7 +969,7 @@ function load(){ try{ const raw=localStorage.getItem(KEY); if(raw){ const s=JSON
 // Copia local en el navegador: si el navegador se queda sin espacio, no debe impedir que el cambio se guarde en la nube.
 let cacheWarned=false;
 function cacheLocal(str){ try{ localStorage.setItem(KEY,str); }catch(e){ if(!cacheWarned){ cacheWarned=true; console.warn('Copia local no guardada:',e); try{ toast('El navegador no tiene espacio para la copia local; los cambios se guardan igual en la nube'); }catch(_){} } } }
-function save(){ chgTrack(lastSaved); histRecord(); lastLocalEdit=Date.now(); cacheLocal(JSON.stringify(state)); if(cloudReady){ clearTimeout(saveTimer); saveTimer=setTimeout(pushCloud,600); } }
+function save(){ chgTrack(lastSaved); histRecord(); lastLocalEdit=Date.now(); rememberActive(); cacheLocal(JSON.stringify(state)); if(cloudReady){ clearTimeout(saveTimer); saveTimer=setTimeout(pushCloud,600); } }
 function proj(){ return state.projects.find(p=>p.id===state.activeId)||state.projects[0]; }
 function curType(){ const p=proj(); return p.types.find(t=>t.id===p.activeTypeId)||p.types[0]; }
 function fieldById(id){ return curType().fields.find(f=>f.id===id); }
